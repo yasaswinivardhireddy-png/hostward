@@ -1,0 +1,4 @@
+bin/
+*.db
+*.exe
+e2e-results.json
