@@ -1,0 +1,44 @@
+# Example agent configuration. Unknown fields are errors.
+interval: 2s
+check_every: 15m
+
+thresholds: # these are the defaults
+  cpu_pressure_pct: 60
+  throttled_pct: 25
+  memory_pressure_pct: 20
+  io_pressure_pct: 40
+  disk_used_pct: 90
+  fd_used_pct: 80
+  open_after: 3 # samples in a row
+  close_after: 5
+
+# Without `agent -apply` these are only reported as dry runs.
+runbooks:
+  - name: delete-rotated-nginx-logs
+    kind: disk_filling
+    service: "mount:/var/log"
+    action: {type: delete_files, dir: /var/log/nginx, match: "*.log.*", older_than: 24h, keep: 5}
+    cooldown: 1h
+    max_per_day: 3
+    verify_within: 1m
+  - name: restart-leaky-exporter
+    kind: fd_exhaustion
+    service: exporter.service
+    action: {type: restart_unit, unit: exporter.service}
+    cooldown: 6h
+    max_per_day: 2
+
+compliance:
+  checks:
+    - {id: kernel, title: Kernel has the fixes we need, type: kernel_min, equals: "6.1", weight: 3}
+    - {id: syn-cookies, title: SYN cookies are on, type: sysctl, key: net.ipv4.tcp_syncookies, equals: "1", fix: true}
+    - {id: aslr, title: Address space randomization is on, type: sysctl, key: kernel.randomize_va_space, equals: "2", weight: 3, fix: true}
+    - {id: no-redirects, title: ICMP redirects are ignored, type: sysctl, key: net.ipv4.conf.all.accept_redirects, equals: "0", fix: true}
+    - {id: somaxconn, title: Listen backlog is large enough, type: sysctl, key: net.core.somaxconn, min: 4096, fix: true}
+    - {id: shadow-mode, title: /etc/shadow is private, type: file_mode, path: /etc/shadow, max_mode: "0640", weight: 3, fix: true}
+    - {id: ssh-no-root, title: Root cannot log in over SSH, type: config_value, path: /etc/ssh/sshd_config, key: PermitRootLogin, equals: "no", weight: 3}
+    - {id: ssh-no-passwords, title: SSH needs a key, type: config_value, path: /etc/ssh/sshd_config, key: PasswordAuthentication, equals: "no", weight: 3}
+    - {id: tmp-mount, title: /tmp cannot hold setuid programs, type: mount_option, path: /tmp, options: [nosuid, nodev]}
+    - {id: ports, title: Only SSH and HTTPS are exposed, type: listen_ports, ports: [22, 443], weight: 2}
+  waivers:
+    - {check: tmp-mount, host: "build-*", until: "2027-03-31", reason: Build hosts are being re-imaged with a separate /tmp}
