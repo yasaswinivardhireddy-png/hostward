@@ -1,0 +1,101 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hostward
+---
+# Create the secret first:
+#   kubectl -n hostward create secret generic hostward --from-literal=token=$(openssl rand -hex 24)
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: hostward-server
+  namespace: hostward
+spec:
+  serviceName: hostward-server
+  replicas: 1 # bbolt is a single-writer database
+  selector:
+    matchLabels: {app: hostward-server}
+  template:
+    metadata:
+      labels: {app: hostward-server}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, fsGroup: 65532}
+      containers:
+        - name: server
+          image: hostward:ci
+          args: [server, -listen, ":8480", -db, /data/hostward.db]
+          env:
+            - name: HOSTWARD_TOKEN
+              valueFrom: {secretKeyRef: {name: hostward, key: token}}
+          ports: [{containerPort: 8480, name: http}]
+          readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 2}
+          livenessProbe: {httpGet: {path: /healthz, port: http}}
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts: [{name: data, mountPath: /data}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hostward-server
+  namespace: hostward
+spec:
+  selector: {app: hostward-server}
+  ports: [{port: 8480, targetPort: http, name: http}]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: hostward-agent
+  namespace: hostward
+spec:
+  selector:
+    matchLabels: {app: hostward-agent}
+  template:
+    metadata:
+      labels: {app: hostward-agent}
+    spec:
+      automountServiceAccountToken: false
+      hostPID: true # to see which process holds a socket or a file
+      tolerations: [{operator: Exists}]
+      containers:
+        - name: agent
+          image: hostward:ci
+          # No -apply: in a cluster, restarting things is Kubernetes' job.
+          args:
+            - agent
+            - -server=http://hostward-server.hostward:8480
+            - -host=$(NODE_NAME)
+            - -proc=/host/proc
+            - -cgroup=/host/cgroup
+            - -root=/host/root
+          env:
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - name: HOSTWARD_TOKEN
+              valueFrom: {secretKeyRef: {name: hostward, key: token}}
+          resources:
+            requests: {cpu: 20m, memory: 48Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            privileged: true # loads eBPF programs and reads /dev/kmsg
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - {name: proc, mountPath: /host/proc, readOnly: true}
+            - {name: cgroup, mountPath: /host/cgroup, readOnly: true}
+            - {name: root, mountPath: /host/root, readOnly: true, mountPropagation: HostToContainer}
+      volumes:
+        - {name: proc, hostPath: {path: /proc}}
+        - {name: cgroup, hostPath: {path: /sys/fs/cgroup}}
+        - {name: root, hostPath: {path: /}}

@@ -1,0 +1,61 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go.mod}
+      - run: sudo apt-get update && sudo apt-get install -y clang llvm libbpf-dev
+      - name: The committed eBPF object matches its source
+        run: |
+          make bpf
+          sha256sum internal/bpf/hostward.bpf.o
+          git diff --exit-code --stat -- internal/bpf/hostward.bpf.o
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with: {name: bpf-object, path: internal/bpf/hostward.bpf.o}
+      - run: test -z "$(gofmt -l .)"
+      - run: make test
+      - name: Fuzz the kernel log and procfs parsers
+        run: go test -run '^$' -fuzz FuzzParsers -fuzztime 30s ./internal/host
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go.mod}
+      - run: make all
+      - run: sudo scripts/e2e.py
+      - if: always()
+        run: |
+          { echo '```json'; cat e2e-results.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: e2e-results, path: e2e-results.json}
+
+  kubernetes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t hostward:ci .
+      - uses: helm/kind-action@v1
+        with: {cluster_name: ci}
+      - run: kind load docker-image hostward:ci --name ci
+      - run: scripts/k8s-smoke.sh
